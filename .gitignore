@@ -1,0 +1,17 @@
+# Python / build / virtualenv
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+.pytest_cache/
+
+# Local artifacts / caches / checkpoints
+checkpoints/
+hf_cache/
+results/*.ckpt
+*.safetensors
+.DS_Store
+.qodo/

@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sdar-dloop"
+version = "0.1.0"
+description = "dLoop (arXiv:2611.26275) Recurrent Latent Refinement adapted for JetLM/SDAR-1.7B-Chat"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.2.0",
+    "numpy>=1.26.0,<2.0; platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "pandas>=2.0.0,<3.0.0; platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "pyarrow>=15.0.0,<20.0.0; platform_machine == 'x86_64' and sys_platform == 'darwin'",
+    "transformers>=4.51.0,<5.0.0",
+    "datasets>=2.19.0",
+    "accelerate>=0.30.0",
+    "safetensors>=0.4.3",
+    "huggingface_hub>=0.23.0",
+    "tqdm>=4.66.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+sdar-dloop-train = "sdar_dloop.train:main"
+sdar-dloop-generate = "sdar_dloop.generate:main"
+sdar-dloop-eval = "sdar_dloop.eval:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
