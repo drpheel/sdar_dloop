@@ -7,8 +7,9 @@ backbone (`JetLM/SDAR-1.7B-Chat`, arXiv:2510.06303).
 
 from __future__ import annotations
 
+import hashlib
 import math
-from typing import Optional, Tuple, Union
+from typing import Dict, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
@@ -36,6 +37,27 @@ except Exception:
     flash_attn_func = None
     flash_rms_norm = None
     _FLASH_ATTN_AVAILABLE = False
+
+_SDPA_GQA_SUPPORT: Optional[bool] = None
+
+
+def _sdpa_supports_gqa() -> bool:
+    """JetPack torch 2.5.0a0 rejects ``enable_gqa``; PyTorch 2.5+ final and 2.8 accept it.
+
+    Repeat-KV is the same grouped-query expansion the CPU path already uses, so both
+    runtimes execute GQA. The probe runs once on CPU and is cached.
+    """
+    global _SDPA_GQA_SUPPORT
+    if _SDPA_GQA_SUPPORT is None:
+        q = torch.ones(1, 2, 1, 4)
+        k = torch.ones(1, 1, 1, 4)
+        v = torch.ones(1, 1, 1, 4)
+        try:
+            F.scaled_dot_product_attention(q, k, v, enable_gqa=True)
+            _SDPA_GQA_SUPPORT = True
+        except TypeError:
+            _SDPA_GQA_SUPPORT = False
+    return _SDPA_GQA_SUPPORT
 
 try:
     from liger_kernel.ops.swiglu import LigerSiLUMulFunction
@@ -94,6 +116,17 @@ def build_dual_stream_block_diffusion_mask(
     return full_mask, noisy_mask
 
 
+def _keep_pass0_positions(
+    updated: torch.Tensor,
+    pass0: torch.Tensor,
+    freeze: Optional[torch.Tensor],
+) -> torch.Tensor:
+    """Put pass-0 hidden states back at positions the extra loop must not rewrite."""
+    if freeze is None:
+        return updated
+    return torch.where(freeze.unsqueeze(-1), pass0, updated)
+
+
 class SDARRMSNorm(nn.Module):
     """RMSNorm matching `SDAR` weights, with CUDA Triton fast-path and portable PyTorch fallback."""
 
@@ -111,6 +144,11 @@ class SDARRMSNorm(nn.Module):
                 bias=None,
                 eps=self.variance_epsilon,
             )
+        # Opt-in. The CUDA kernel is a few bf16 ulps off the reference formula, so training
+        # and quality evals stay on the reference path unless inference optimization is enabled.
+        if getattr(self, "_use_fast_norm", False) and hidden_states.is_cuda and hasattr(F, "rms_norm"):
+            w = self.weight if self.weight.dtype == input_dtype else self.weight.to(input_dtype)
+            return F.rms_norm(hidden_states, (self.weight.shape[0],), w, self.variance_epsilon)
         hidden_fp32 = hidden_states.to(torch.float32)
         variance = hidden_fp32.pow(2).mean(-1, keepdim=True)
         hidden_fp32 = hidden_fp32 * torch.rsqrt(variance + self.variance_epsilon)
@@ -120,10 +158,36 @@ class SDARRMSNorm(nn.Module):
         return f"{tuple(self.weight.shape)}, eps={self.variance_epsilon}"
 
 
+class LoopLoRAAdapter(nn.Module):
+    """Low-rank residual adapter activated only during extra recurrent passes (`k >= 1`).
+
+    Pass 0 (`k = 0`) skips this module entirely, keeping the base model's `k = 0`
+    outputs and stopping behavior bit-for-bit unchanged.
+    """
+
+    def __init__(self, in_features: int, out_features: int, rank: int, alpha: float = 32.0):
+        super().__init__()
+        self.rank = int(rank)
+        self.scaling = float(alpha) / float(rank)
+        self.lora_A = nn.Linear(in_features, self.rank, bias=False)
+        self.lora_B = nn.Linear(self.rank, out_features, bias=False)
+        self.lora_A._is_loop_lora = True
+        self.lora_B._is_loop_lora = True
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        with torch.no_grad():
+            nn.init.kaiming_uniform_(self.lora_A.weight, a=math.sqrt(5))
+            nn.init.zeros_(self.lora_B.weight)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.lora_B(self.lora_A(x)) * self.scaling
+
+
 class SDARMLP(nn.Module):
     """SwiGLU MLP matching `SDARMLP` parameter layout."""
 
-    def __init__(self, config: SDARDLoopConfig):
+    def __init__(self, config: SDARDLoopConfig, layer_idx: int = -1):
         super().__init__()
         self.config = config
         self.hidden_size = config.hidden_size
@@ -132,11 +196,55 @@ class SDARMLP(nn.Module):
         self.up_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=False)
         self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=False)
         self.act_fn = ACT2FN[config.hidden_act]
+        lora_rank = int(getattr(config, "loop_lora_rank", 0))
+        in_loop = config.loop_start <= layer_idx < config.loop_end
+        if lora_rank > 0 and in_loop:
+            alpha = float(getattr(config, "loop_lora_alpha", 32.0))
+            self.loop_lora_gate: Optional[LoopLoRAAdapter] = LoopLoRAAdapter(
+                self.hidden_size, self.intermediate_size, lora_rank, alpha
+            )
+            self.loop_lora_up: Optional[LoopLoRAAdapter] = LoopLoRAAdapter(
+                self.hidden_size, self.intermediate_size, lora_rank, alpha
+            )
+            self.loop_lora_down: Optional[LoopLoRAAdapter] = LoopLoRAAdapter(
+                self.intermediate_size, self.hidden_size, lora_rank, alpha
+            )
+        else:
+            self.loop_lora_gate = None
+            self.loop_lora_up = None
+            self.loop_lora_down = None
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if _LIGER_AVAILABLE and x.is_cuda:
-            return self.down_proj(LigerSiLUMulFunction.apply(self.gate_proj(x), self.up_proj(x)))
-        return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+    def forward(self, x: torch.Tensor, use_loop_lora: bool = False) -> torch.Tensor:
+        fused = getattr(self, "_fused_gate_up", None)
+        if fused is not None:
+            gate, up = fused(x).chunk(2, dim=-1)
+        else:
+            gate = self.gate_proj(x)
+            up = self.up_proj(x)
+        if use_loop_lora and self.loop_lora_gate is not None:
+            gate = gate + self.loop_lora_gate(x)
+            up = up + self.loop_lora_up(x)
+        if fused is None and not (use_loop_lora and self.loop_lora_gate is not None) and _LIGER_AVAILABLE and x.is_cuda:
+            inter = LigerSiLUMulFunction.apply(gate, up)
+        else:
+            inter = self.act_fn(gate) * up
+        out = self.down_proj(inter)
+        if use_loop_lora and self.loop_lora_down is not None:
+            out = out + self.loop_lora_down(inter)
+        return out
+
+    @torch.no_grad()
+    def fuse_for_inference(self) -> None:
+        """Pack gate_proj and up_proj into one lossless linear projection for inference."""
+        if getattr(self, "_fused_gate_up", None) is not None:
+            return
+        w = torch.cat([self.gate_proj.weight.data, self.up_proj.weight.data], dim=0).contiguous()
+        fused = nn.Linear(self.hidden_size, 2 * self.intermediate_size, bias=False, device=w.device, dtype=w.dtype)
+        fused.weight.data.copy_(w)
+        self._fused_gate_up = fused
+        # Free duplicate references on memory-constrained devices while keeping module attributes valid
+        self.gate_proj = None  # type: ignore[assignment]
+        self.up_proj = None  # type: ignore[assignment]
 
 
 def rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -169,6 +277,102 @@ def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
         batch, num_key_value_heads, n_rep, slen, head_dim
     )
     return hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)
+
+
+class StaticBlockKVCache:
+    """Pre-allocated KV buffer for block-diffusion decoding without per-step ``torch.cat`` copies."""
+
+    def __init__(
+        self,
+        num_layers: int,
+        batch_size: int,
+        num_kv_heads: int,
+        max_seq_len: int,
+        head_dim: int,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> None:
+        self.k = torch.empty(
+            (num_layers, batch_size, num_kv_heads, max_seq_len, head_dim),
+            dtype=dtype,
+            device=device,
+        )
+        self.v = torch.empty(
+            (num_layers, batch_size, num_kv_heads, max_seq_len, head_dim),
+            dtype=dtype,
+            device=device,
+        )
+        self.seq_len = [0] * num_layers
+
+    def get_seq_length(self, layer_idx: int = 0) -> int:
+        return self.seq_len[layer_idx]
+
+    def apply(
+        self,
+        layer_idx: int,
+        key_states: torch.Tensor,
+        value_states: torch.Tensor,
+        *,
+        store_kv: bool,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        start = self.seq_len[layer_idx]
+        if not store_kv and (key_states.requires_grad or value_states.requires_grad):
+            if start == 0:
+                return key_states, value_states
+            return (
+                torch.cat([self.k[layer_idx, :, :, :start, :].to(key_states.dtype), key_states], dim=-2),
+                torch.cat([self.v[layer_idx, :, :, :start, :].to(value_states.dtype), value_states], dim=-2),
+            )
+        end = start + int(key_states.shape[-2])
+        self.k[layer_idx, :, :, start:end, :] = key_states.to(self.k.dtype)
+        self.v[layer_idx, :, :, start:end, :] = value_states.to(self.v.dtype)
+        if store_kv:
+            self.seq_len[layer_idx] = end
+        return self.k[layer_idx, :, :, :end, :], self.v[layer_idx, :, :, :end, :]
+
+
+class RowSubsetKVCache:
+    """Batch-row subset view over a ``StaticBlockKVCache`` for adaptive loops and active-row skipping."""
+
+    def __init__(
+        self,
+        parent: StaticBlockKVCache,
+        row_indices: torch.LongTensor,
+        *,
+        allow_store: bool = False,
+    ) -> None:
+        self.parent = parent
+        self.row_indices = row_indices
+        self.allow_store = allow_store
+
+    def get_seq_length(self, layer_idx: int = 0) -> int:
+        return self.parent.seq_len[layer_idx]
+
+    def apply(
+        self,
+        layer_idx: int,
+        key_states: torch.Tensor,
+        value_states: torch.Tensor,
+        *,
+        store_kv: bool,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        start = self.parent.seq_len[layer_idx]
+        if store_kv:
+            if not self.allow_store:
+                raise ValueError("RowSubsetKVCache does not support store_kv=True")
+            end = start + int(key_states.shape[-2])
+            self.parent.k[layer_idx, self.row_indices, :, start:end, :] = key_states.to(self.parent.k.dtype)
+            self.parent.v[layer_idx, self.row_indices, :, start:end, :] = value_states.to(self.parent.v.dtype)
+            self.parent.seq_len[layer_idx] = end
+            return (
+                self.parent.k[layer_idx, self.row_indices, :, :end, :],
+                self.parent.v[layer_idx, self.row_indices, :, :end, :],
+            )
+        if start == 0:
+            return key_states, value_states
+        k_prefix = self.parent.k[layer_idx, self.row_indices, :, :start, :].to(key_states.dtype)
+        v_prefix = self.parent.v[layer_idx, self.row_indices, :, :start, :].to(value_states.dtype)
+        return torch.cat([k_prefix, key_states], dim=-2), torch.cat([v_prefix, value_states], dim=-2)
 
 
 def _get_cached_kv(
@@ -249,6 +453,50 @@ class SDARAttention(nn.Module):
         )
         self.q_norm = SDARRMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = SDARRMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        lora_rank = int(getattr(config, "loop_lora_rank", 0))
+        in_loop = config.loop_start <= layer_idx < config.loop_end
+        if lora_rank > 0 and in_loop:
+            alpha = float(getattr(config, "loop_lora_alpha", 32.0))
+            q_out = config.num_attention_heads * self.head_dim
+            kv_out = config.num_key_value_heads * self.head_dim
+            self.loop_lora_q: Optional[LoopLoRAAdapter] = LoopLoRAAdapter(
+                config.hidden_size, q_out, lora_rank, alpha
+            )
+            self.loop_lora_k: Optional[LoopLoRAAdapter] = LoopLoRAAdapter(
+                config.hidden_size, kv_out, lora_rank, alpha
+            )
+            self.loop_lora_v: Optional[LoopLoRAAdapter] = LoopLoRAAdapter(
+                config.hidden_size, kv_out, lora_rank, alpha
+            )
+            self.loop_lora_o: Optional[LoopLoRAAdapter] = LoopLoRAAdapter(
+                q_out, config.hidden_size, lora_rank, alpha
+            )
+        else:
+            self.loop_lora_q = None
+            self.loop_lora_k = None
+            self.loop_lora_v = None
+            self.loop_lora_o = None
+
+    @torch.no_grad()
+    def fuse_for_inference(self) -> None:
+        """Pack q_proj, k_proj, and v_proj into one lossless linear projection for inference."""
+        if getattr(self, "_fused_qkv", None) is not None:
+            return
+        q_dim = self.q_proj.out_features
+        kv_dim = self.k_proj.out_features
+        has_bias = self.q_proj.bias is not None
+        w = torch.cat([self.q_proj.weight.data, self.k_proj.weight.data, self.v_proj.weight.data], dim=0).contiguous()
+        fused = nn.Linear(self.hidden_size, q_dim + 2 * kv_dim, bias=has_bias, device=w.device, dtype=w.dtype)
+        fused.weight.data.copy_(w)
+        if has_bias:
+            b = torch.cat([self.q_proj.bias.data, self.k_proj.bias.data, self.v_proj.bias.data], dim=0).contiguous()
+            fused.bias.data.copy_(b)
+        self._q_dim = q_dim
+        self._kv_dim = kv_dim
+        self._fused_qkv = fused
+        self.q_proj = None  # type: ignore[assignment]
+        self.k_proj = None  # type: ignore[assignment]
+        self.v_proj = None  # type: ignore[assignment]
 
     def forward(
         self,
@@ -260,14 +508,28 @@ class SDARAttention(nn.Module):
         prefix_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         return_clean_kv_len: Optional[int] = None,
         output_attentions: bool = False,
+        use_loop_lora: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor, torch.Tensor]]]:
         input_shape = hidden_states.shape[:-1]
         bsz, q_len = input_shape
         hidden_shape = (*input_shape, -1, self.head_dim)
 
-        query_states = self.q_norm(self.q_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
-        key_states = self.k_norm(self.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
-        value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        fused_qkv = getattr(self, "_fused_qkv", None)
+        if fused_qkv is not None:
+            q_raw, k_raw, v_raw = fused_qkv(hidden_states).split(
+                (self._q_dim, self._kv_dim, self._kv_dim), dim=-1
+            )
+        else:
+            q_raw = self.q_proj(hidden_states)
+            k_raw = self.k_proj(hidden_states)
+            v_raw = self.v_proj(hidden_states)
+        if use_loop_lora and self.loop_lora_q is not None:
+            q_raw = q_raw + self.loop_lora_q(hidden_states)
+            k_raw = k_raw + self.loop_lora_k(hidden_states)
+            v_raw = v_raw + self.loop_lora_v(hidden_states)
+        query_states = self.q_norm(q_raw.view(hidden_shape)).transpose(1, 2)
+        key_states = self.k_norm(k_raw.view(hidden_shape)).transpose(1, 2)
+        value_states = v_raw.view(hidden_shape).transpose(1, 2)
 
         cos, sin = position_embeddings
         query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
@@ -282,6 +544,10 @@ class SDARAttention(nn.Module):
         if prefix_kv is not None:
             key_states = torch.cat([prefix_kv[0], key_states], dim=-2)
             value_states = torch.cat([prefix_kv[1], value_states], dim=-2)
+        elif isinstance(past_key_value, (StaticBlockKVCache, RowSubsetKVCache)):
+            key_states, value_states = past_key_value.apply(
+                self.layer_idx, key_states, value_states, store_kv=store_kv
+            )
         elif past_key_value is not None and store_kv:
             key_states, value_states = past_key_value.update(key_states, value_states, self.layer_idx)
         elif past_key_value is not None and not store_kv:
@@ -328,7 +594,7 @@ class SDARAttention(nn.Module):
             )
         else:
             is_default_causal = norm_mask is None and q_len > 1 and kv_len == q_len
-            if query_states.is_cuda:
+            if query_states.is_cuda and _sdpa_supports_gqa():
                 attn_output = F.scaled_dot_product_attention(
                     query=query_states,
                     key=key_states,
@@ -352,8 +618,10 @@ class SDARAttention(nn.Module):
             attn_output = attn_output.transpose(1, 2).contiguous()
 
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
-        attn_output = self.o_proj(attn_output)
-        return attn_output, attn_weights, clean_kv
+        proj_out = self.o_proj(attn_output)
+        if use_loop_lora and self.loop_lora_o is not None:
+            proj_out = proj_out + self.loop_lora_o(attn_output)
+        return proj_out, attn_weights, clean_kv
 
 
 class SDARDecoderLayer(nn.Module):
@@ -363,7 +631,7 @@ class SDARDecoderLayer(nn.Module):
         super().__init__()
         self.hidden_size = config.hidden_size
         self.self_attn = SDARAttention(config=config, layer_idx=layer_idx)
-        self.mlp = SDARMLP(config)
+        self.mlp = SDARMLP(config, layer_idx=layer_idx)
         self.input_layernorm = SDARRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = SDARRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
@@ -377,6 +645,7 @@ class SDARDecoderLayer(nn.Module):
         prefix_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         return_clean_kv_len: Optional[int] = None,
         output_attentions: bool = False,
+        use_loop_lora: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor, torch.Tensor]]]:
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
@@ -390,12 +659,13 @@ class SDARDecoderLayer(nn.Module):
             prefix_kv=prefix_kv,
             return_clean_kv_len=return_clean_kv_len,
             output_attentions=output_attentions,
+            use_loop_lora=use_loop_lora,
         )
         hidden_states = residual + attn_out
 
         residual = hidden_states
         hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = self.mlp(hidden_states)
+        hidden_states = self.mlp(hidden_states, use_loop_lora=use_loop_lora)
         hidden_states = residual + hidden_states
 
         return hidden_states, attn_weights, clean_kv
@@ -510,8 +780,12 @@ class SDARDLoopPreTrainedModel(PreTrainedModel):
         std = self.config.initializer_range
         if isinstance(module, ParcaeInputFusion):
             module.reset_parameters()
+        elif isinstance(module, LoopLoRAAdapter):
+            module.reset_parameters()
         elif getattr(module, "_is_parcae_proj", False):
             nn.init.eye_(module.weight)
+        elif getattr(module, "_is_loop_lora", False):
+            return
         elif isinstance(module, nn.Linear):
             module.weight.data.normal_(mean=0.0, std=std)
             if module.bias is not None:
@@ -560,6 +834,7 @@ class SDARDLoopModel(SDARDLoopPreTrainedModel):
         prefix_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         return_clean_kv_len: Optional[int] = None,
         output_attentions: bool = False,
+        use_loop_lora: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor, torch.Tensor]]]:
         if self.gradient_checkpointing and self.training:
             return torch_checkpoint(
@@ -572,6 +847,7 @@ class SDARDLoopModel(SDARDLoopPreTrainedModel):
                 prefix_kv,
                 return_clean_kv_len,
                 output_attentions,
+                use_loop_lora,
                 use_reentrant=False,
             )
         return layer(
@@ -583,6 +859,7 @@ class SDARDLoopModel(SDARDLoopPreTrainedModel):
             prefix_kv=prefix_kv,
             return_clean_kv_len=return_clean_kv_len,
             output_attentions=output_attentions,
+            use_loop_lora=use_loop_lora,
         )
 
     def forward(
@@ -597,9 +874,11 @@ class SDARDLoopModel(SDARDLoopPreTrainedModel):
         num_extra_loops: Optional[int] = None,
         dual_stream_seq_len: Optional[int] = None,
         noisy_attention_mask: Optional[torch.Tensor] = None,
+        freeze_noisy_positions: Optional[torch.Tensor] = None,
         output_attentions: Optional[bool] = None,
         output_hidden_states: Optional[bool] = None,
         cache_position: Optional[torch.LongTensor] = None,
+        position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> BaseModelOutputWithPast:
         """Forward pass supporting both cached block-diffusion inference and dual-stream training.
 
@@ -631,7 +910,7 @@ class SDARDLoopModel(SDARDLoopPreTrainedModel):
         if self.gradient_checkpointing and self.training and use_cache:
             use_cache = False
 
-        if not isinstance(past_key_values, (type(None), Cache)):
+        if not isinstance(past_key_values, (type(None), Cache, StaticBlockKVCache, RowSubsetKVCache)):
             raise ValueError("`past_key_values` must be a `Cache` instance or `None`.")
 
         if inputs_embeds is None:
@@ -640,20 +919,19 @@ class SDARDLoopModel(SDARDLoopPreTrainedModel):
         if use_cache and past_key_values is None:
             past_key_values = DynamicCache()
 
-        if cache_position is None:
-            past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
-            cache_position = torch.arange(
-                past_seen_tokens,
-                past_seen_tokens + inputs_embeds.shape[1],
-                device=inputs_embeds.device,
-            )
-
-        if position_ids is None:
+        if position_ids is None and position_embeddings is None:
             if dual_stream_seq_len is not None:
                 pos_single = torch.arange(dual_stream_seq_len, device=inputs_embeds.device)
                 position_ids = torch.cat([pos_single, pos_single], dim=0).unsqueeze(0)
-            else:
+            elif cache_position is not None:
                 position_ids = cache_position.unsqueeze(0)
+            else:
+                past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
+                position_ids = torch.arange(
+                    past_seen_tokens,
+                    past_seen_tokens + inputs_embeds.shape[1],
+                    device=inputs_embeds.device,
+                ).unsqueeze(0)
 
         # Finalized/clean blocks always commit pass-0 KV states
         k_loops = 0 if store_kv else (
@@ -663,7 +941,8 @@ class SDARDLoopModel(SDARDLoopPreTrainedModel):
             raise ValueError(f"num_extra_loops must be >= 0, got {k_loops}")
 
         hidden_states = inputs_embeds
-        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+        if position_embeddings is None:
+            position_embeddings = self.rotary_emb(hidden_states, position_ids)
 
         all_hidden_states = () if output_hidden_states else None
         all_self_attns = () if output_attentions else None
@@ -692,6 +971,7 @@ class SDARDLoopModel(SDARDLoopPreTrainedModel):
         # 2. Shared Loop Block pass 0: layers[loop_start : loop_end]
         need_clean_kv = dual_stream_seq_len is not None and k_loops > 0
         clean_loop_kvs: list[Optional[Tuple[torch.Tensor, torch.Tensor]]] = []
+        pass0_lora = bool(getattr(self.config, "apply_lora_on_pass0", False))
 
         for layer_idx in range(loop_start, loop_end):
             if output_hidden_states:
@@ -705,6 +985,7 @@ class SDARDLoopModel(SDARDLoopPreTrainedModel):
                 store_kv=store_kv,
                 return_clean_kv_len=dual_stream_seq_len if need_clean_kv else None,
                 output_attentions=output_attentions,
+                use_loop_lora=pass0_lora,
             )
             if need_clean_kv:
                 clean_loop_kvs.append(clean_kv)
@@ -733,8 +1014,15 @@ class SDARDLoopModel(SDARDLoopPreTrainedModel):
                     )
                     noisy_attention_mask = norm_full[:, :, L:, :]
 
+                h_pass0 = h_noisy
+                if freeze_noisy_positions is not None and freeze_noisy_positions.shape[:2] != h_pass0.shape[:2]:
+                    raise ValueError(
+                        f"freeze_noisy_positions shape {tuple(freeze_noisy_positions.shape)} "
+                        f"does not match noisy hidden {tuple(h_pass0.shape[:2])}"
+                    )
                 for _ in range(k_loops):
                     x_loop = self.input_fusion(h_noisy, e_noisy)
+                    x_loop = _keep_pass0_positions(x_loop, h_pass0, freeze_noisy_positions)
                     cur_h = x_loop
                     for offset, layer_idx in enumerate(range(loop_start, loop_end)):
                         if output_hidden_states:
@@ -748,7 +1036,9 @@ class SDARDLoopModel(SDARDLoopPreTrainedModel):
                             store_kv=False,
                             prefix_kv=clean_loop_kvs[offset],
                             output_attentions=output_attentions,
+                            use_loop_lora=True,
                         )
+                        cur_h = _keep_pass0_positions(cur_h, h_pass0, freeze_noisy_positions)
                         if output_attentions:
                             all_self_attns += (attn_w,)
                     h_noisy = cur_h
@@ -769,6 +1059,7 @@ class SDARDLoopModel(SDARDLoopPreTrainedModel):
                             past_key_value=past_key_values,
                             store_kv=False,
                             output_attentions=output_attentions,
+                            use_loop_lora=True,
                         )
                         if output_attentions:
                             all_self_attns += (attn_w,)
@@ -801,6 +1092,168 @@ class SDARDLoopModel(SDARDLoopPreTrainedModel):
             attentions=all_self_attns,
         )
 
+    def forward_pass0_with_states(
+        self,
+        input_ids: torch.LongTensor,
+        *,
+        attention_mask: Optional[torch.Tensor] = None,
+        position_ids: Optional[torch.LongTensor] = None,
+        position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        past_key_values: Optional[Union[Cache, StaticBlockKVCache, RowSubsetKVCache]] = None,
+        use_loop_lora: Optional[bool] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run pass 0 (`k=0`, `store_kv=False`) and return `(normed_hidden, h_loop_0, anchor_e)`.
+
+        Used by confidence-gated adaptive decoding so confident rows commit immediately while
+        uncertain rows resume directly from `(h_loop_0, anchor_e)` without re-running the Prelude.
+        """
+        hidden_states = self.embed_tokens(input_ids)
+        if position_embeddings is None:
+            if position_ids is None:
+                past_seen = past_key_values.get_seq_length() if past_key_values is not None else 0
+                position_ids = torch.arange(
+                    past_seen, past_seen + hidden_states.shape[1], device=hidden_states.device
+                ).unsqueeze(0)
+            position_embeddings = self.rotary_emb(hidden_states, position_ids)
+
+        loop_start = self.config.loop_start
+        loop_end = self.config.loop_end
+        pass0_lora = bool(getattr(self.config, "apply_lora_on_pass0", False)) if use_loop_lora is None else bool(use_loop_lora)
+
+        for layer_idx in range(0, loop_start):
+            hidden_states, _, _ = self._run_layer(
+                self.layers[layer_idx],
+                hidden_states=hidden_states,
+                position_embeddings=position_embeddings,
+                attention_mask=attention_mask,
+                past_key_value=past_key_values,
+                store_kv=False,
+                output_attentions=False,
+            )
+        anchor_e = hidden_states
+
+        for layer_idx in range(loop_start, loop_end):
+            hidden_states, _, _ = self._run_layer(
+                self.layers[layer_idx],
+                hidden_states=hidden_states,
+                position_embeddings=position_embeddings,
+                attention_mask=attention_mask,
+                past_key_value=past_key_values,
+                store_kv=False,
+                output_attentions=False,
+                use_loop_lora=pass0_lora,
+            )
+        h_loop_0 = hidden_states
+
+        coda_h = h_loop_0
+        for layer_idx in range(loop_end, self.config.num_hidden_layers):
+            coda_h, _, _ = self._run_layer(
+                self.layers[layer_idx],
+                hidden_states=coda_h,
+                position_embeddings=position_embeddings,
+                attention_mask=attention_mask,
+                past_key_value=past_key_values,
+                store_kv=False,
+                output_attentions=False,
+            )
+        return self.norm(coda_h), h_loop_0, anchor_e
+
+    def forward_from_anchor_pass0(
+        self,
+        anchor_e: torch.Tensor,
+        *,
+        position_embeddings: Tuple[torch.Tensor, torch.Tensor],
+        attention_mask: Optional[torch.Tensor] = None,
+        past_key_values: Optional[Union[Cache, StaticBlockKVCache, RowSubsetKVCache]] = None,
+        use_loop_lora: bool = True,
+    ) -> torch.Tensor:
+        """Run pass-0 layers `[loop_start, num_hidden_layers)` from Prelude `anchor_e` (for unlooped `k=0` LoRA GRPO)."""
+        cur_h = anchor_e
+        for layer_idx in range(self.config.loop_start, self.config.loop_end):
+            cur_h, _, _ = self._run_layer(
+                self.layers[layer_idx],
+                hidden_states=cur_h,
+                position_embeddings=position_embeddings,
+                attention_mask=attention_mask,
+                past_key_value=past_key_values,
+                store_kv=False,
+                output_attentions=False,
+                use_loop_lora=use_loop_lora,
+            )
+        for layer_idx in range(self.config.loop_end, self.config.num_hidden_layers):
+            cur_h, _, _ = self._run_layer(
+                self.layers[layer_idx],
+                hidden_states=cur_h,
+                position_embeddings=position_embeddings,
+                attention_mask=attention_mask,
+                past_key_value=past_key_values,
+                store_kv=False,
+                output_attentions=False,
+            )
+        return self.norm(cur_h)
+
+    def forward_extra_loop_step(
+        self,
+        h_loop: torch.Tensor,
+        anchor_e: torch.Tensor,
+        *,
+        position_embeddings: Tuple[torch.Tensor, torch.Tensor],
+        attention_mask: Optional[torch.Tensor] = None,
+        past_key_values: Optional[Union[Cache, StaticBlockKVCache, RowSubsetKVCache]] = None,
+        num_steps: int = 1,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Run `num_steps` extra recurrent loop passes from `(h_loop, anchor_e)` and score via Coda."""
+        loop_start = self.config.loop_start
+        loop_end = self.config.loop_end
+
+        cur_h = h_loop
+        for _ in range(num_steps):
+            cur_h = self.input_fusion(cur_h, anchor_e)
+            for layer_idx in range(loop_start, loop_end):
+                cur_h, _, _ = self._run_layer(
+                    self.layers[layer_idx],
+                    hidden_states=cur_h,
+                    position_embeddings=position_embeddings,
+                    attention_mask=attention_mask,
+                    past_key_value=past_key_values,
+                    store_kv=False,
+                    output_attentions=False,
+                    use_loop_lora=True,
+                )
+        next_h_loop = cur_h
+
+        coda_h = next_h_loop
+        for layer_idx in range(loop_end, self.config.num_hidden_layers):
+            coda_h, _, _ = self._run_layer(
+                self.layers[layer_idx],
+                hidden_states=coda_h,
+                position_embeddings=position_embeddings,
+                attention_mask=attention_mask,
+                past_key_value=past_key_values,
+                store_kv=False,
+                output_attentions=False,
+            )
+        return self.norm(coda_h), next_h_loop
+
+
+def _is_loop_exclusive_param(name: str) -> bool:
+    """True only for parameters that never execute at `k = 0` (`input_fusion` + `loop_lora_*`)."""
+    return "input_fusion." in name or ".loop_lora_" in name
+
+
+def _is_fusion_or_loop_param(name: str, loop_start: int, loop_end: int) -> bool:
+    """True for Parcae fusion parameters and decoder layers in ``[loop_start, loop_end)``."""
+    if "input_fusion." in name:
+        return True
+    parts = name.split(".")
+    if "layers" not in parts:
+        return False
+    index = parts.index("layers")
+    if index + 1 >= len(parts) or not parts[index + 1].isdigit():
+        return False
+    layer_idx = int(parts[index + 1])
+    return loop_start <= layer_idx < loop_end
+
 
 class SDARDLoopForCausalLM(SDARDLoopPreTrainedModel, GenerationMixin):
     """Causal / Block-Diffusion LM head over `SDARDLoopModel` with Multi-Depth SFT loss."""
@@ -832,6 +1285,50 @@ class SDARDLoopForCausalLM(SDARDLoopPreTrainedModel, GenerationMixin):
     def get_decoder(self) -> SDARDLoopModel:
         return self.model
 
+    @torch.no_grad()
+    def optimize_for_inference(self) -> "SDARDLoopForCausalLM":
+        """Apply lossless inference-only weight packing (fused QKV and Gate+Up projections).
+
+        Mathematically identical to unfused linear projections; reduces GEMM kernel launches
+        and input activation reads per layer on memory-bandwidth-bound GPUs (e.g. Jetson Orin).
+        Do not call before training or ``save_pretrained``.
+        """
+        self.eval()
+        for module in self.modules():
+            if isinstance(module, SDARRMSNorm):
+                module._use_fast_norm = True
+        for layer in self.model.layers:
+            layer.self_attn.fuse_for_inference()
+            layer.mlp.fuse_for_inference()
+        return self
+
+    def set_trainable_phase(self, phase: str) -> int:
+        """Freeze or unfreeze parameters for training phases.
+
+        ``phase="a"`` trains the Parcae translator and shared loop layers ``[loop_start, loop_end)``.
+        ``phase="b"`` trains every parameter.
+        ``phase="loop_only"`` trains only ``input_fusion`` and ``loop_lora_*``, leaving every
+        weight executed on pass 0 (`k = 0`) frozen bit-for-bit.
+        Returns the number of trainable tensors.
+        """
+        if phase not in ("a", "b", "loop_only", "lora_only"):
+            raise ValueError(f"trainable phase must be 'a', 'b', 'loop_only', or 'lora_only', got {phase!r}")
+        loop_start = int(self.config.loop_start)
+        loop_end = int(self.config.loop_end)
+        trainable = 0
+        for name, param in self.named_parameters():
+            if phase == "b":
+                allowed = True
+            elif phase == "loop_only":
+                allowed = _is_loop_exclusive_param(name)
+            elif phase == "lora_only":
+                allowed = ".loop_lora_" in name
+            else:
+                allowed = _is_fusion_or_loop_param(name, loop_start, loop_end)
+            param.requires_grad = allowed
+            trainable += int(allowed)
+        return trainable
+
     @classmethod
     def from_sdar_pretrained(
         cls,
@@ -843,6 +1340,9 @@ class SDARDLoopForCausalLM(SDARDLoopPreTrainedModel, GenerationMixin):
         default_extra_loops: Optional[int] = None,
         block_length: Optional[int] = None,
         mask_token_id: Optional[int] = None,
+        loop_lora_rank: Optional[int] = None,
+        loop_lora_alpha: Optional[float] = None,
+        apply_lora_on_pass0: Optional[bool] = None,
         **pretrained_kwargs,
     ) -> "SDARDLoopForCausalLM":
         """Load either an upstream `JetLM/SDAR-*` checkpoint or a saved `SDARDLoop` checkpoint."""
@@ -859,6 +1359,12 @@ class SDARDLoopForCausalLM(SDARDLoopPreTrainedModel, GenerationMixin):
             overrides["block_length"] = block_length
         if mask_token_id is not None:
             overrides["mask_token_id"] = mask_token_id
+        if loop_lora_rank is not None:
+            overrides["loop_lora_rank"] = loop_lora_rank
+        if loop_lora_alpha is not None:
+            overrides["loop_lora_alpha"] = loop_lora_alpha
+        if apply_lora_on_pass0 is not None:
+            overrides["apply_lora_on_pass0"] = bool(apply_lora_on_pass0)
 
         config = SDARDLoopConfig.from_sdar_pretrained(
             pretrained_model_name_or_path,
@@ -877,15 +1383,28 @@ class SDARDLoopForCausalLM(SDARDLoopPreTrainedModel, GenerationMixin):
             "model.input_fusion.b",
             "model.input_fusion.B.weight",
         }
-        non_fusion_missing = missing - expected_fusion_keys
-        if non_fusion_missing or unexpected:
+        expected_lora_keys = {
+            name for name, _ in model.named_parameters() if ".loop_lora_" in name
+        }
+        non_allowed_missing = missing - expected_fusion_keys - expected_lora_keys
+        if non_allowed_missing or unexpected:
             raise RuntimeError(
                 f"Unexpected checkpoint key mismatch when loading {pretrained_model_name_or_path}: "
-                f"non_fusion_missing={sorted(non_fusion_missing)}, unexpected={unexpected}"
+                f"non_allowed_missing={sorted(non_allowed_missing)}, unexpected={unexpected}"
             )
         if missing & expected_fusion_keys:
             # Base SDAR checkpoint had no Parcae fusion weights; guarantee exact 0.5H + 0.5E init
             model.model.input_fusion.reset_parameters()
+        if missing & expected_lora_keys:
+            # Newly added k>=1-only LoRA adapters start at exact zero residual
+            for module in model.modules():
+                if isinstance(module, LoopLoRAAdapter):
+                    module.reset_parameters()
+        if not getattr(model.config, "base_model_name_or_path", None):
+            model.config.base_model_name_or_path = str(pretrained_model_name_or_path)
+        fp = compute_backbone_fingerprint(model)
+        model.config.backbone_sha256 = fp["backbone_sha256"]
+        model.config.backbone_probe64_sha256 = fp["backbone_probe64_sha256"]
         return model
 
     def forward(
@@ -901,10 +1420,13 @@ class SDARDLoopForCausalLM(SDARDLoopPreTrainedModel, GenerationMixin):
         num_extra_loops: Optional[int] = None,
         dual_stream_seq_len: Optional[int] = None,
         noisy_attention_mask: Optional[torch.Tensor] = None,
+        freeze_noisy_positions: Optional[torch.Tensor] = None,
         output_attentions: Optional[bool] = None,
         output_hidden_states: Optional[bool] = None,
         cache_position: Optional[torch.LongTensor] = None,
+        position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         logits_to_keep: Union[int, torch.Tensor] = 0,
+        return_logits: bool = True,
     ) -> CausalLMOutputWithPast:
         outputs = self.model(
             input_ids=input_ids,
@@ -917,9 +1439,11 @@ class SDARDLoopForCausalLM(SDARDLoopPreTrainedModel, GenerationMixin):
             num_extra_loops=num_extra_loops,
             dual_stream_seq_len=dual_stream_seq_len,
             noisy_attention_mask=noisy_attention_mask,
+            freeze_noisy_positions=freeze_noisy_positions,
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
             cache_position=cache_position,
+            position_embeddings=position_embeddings,
         )
 
         hidden_states = outputs.last_hidden_state
@@ -931,16 +1455,30 @@ class SDARDLoopForCausalLM(SDARDLoopPreTrainedModel, GenerationMixin):
             slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
         )
         hidden_states = hidden_states[:, slice_indices, :].contiguous()
-        logits = self.lm_head(hidden_states)
 
         loss: Optional[torch.Tensor] = None
-        if labels is not None:
-            # Standard unweighted masked-token cross-entropy (dLoop Eq.: -1/|M| sum_{i in M} log p(y_i | x, k))
-            if (labels != -100).any():
-                loss_fct = nn.CrossEntropyLoss(ignore_index=-100)
-                loss = loss_fct(logits.float().view(-1, self.config.vocab_size), labels.view(-1))
+        logits: Optional[torch.Tensor] = None
+        if labels is not None and not return_logits:
+            # Project only masked positions (labels != -100) through the 151k-vocab lm_head.
+            flat_labels = labels.reshape(-1)
+            valid = flat_labels != -100
+            if bool(valid.any()):
+                masked_hidden = hidden_states.reshape(-1, hidden_states.shape[-1])[valid]
+                masked_logits = self.lm_head(masked_hidden)
+                loss = F.cross_entropy(masked_logits.float(), flat_labels[valid])
             else:
-                loss = logits.float().sum() * 0.0
+                loss = hidden_states.float().sum() * 0.0
+        elif not return_logits:
+            logits = None
+        else:
+            logits = self.lm_head(hidden_states)
+            if labels is not None:
+                # Standard unweighted masked-token cross-entropy (dLoop Eq.: -1/|M| sum_{i in M} log p(y_i | x, k))
+                if (labels != -100).any():
+                    loss_fct = nn.CrossEntropyLoss(ignore_index=-100)
+                    loss = loss_fct(logits.float().view(-1, self.config.vocab_size), labels.view(-1))
+                else:
+                    loss = logits.float().sum() * 0.0
 
         return CausalLMOutputWithPast(
             loss=loss,
@@ -948,6 +1486,101 @@ class SDARDLoopForCausalLM(SDARDLoopPreTrainedModel, GenerationMixin):
             past_key_values=outputs.past_key_values,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
+        )
+
+    def forward_pass0_with_states(
+        self,
+        input_ids: torch.LongTensor,
+        *,
+        attention_mask: Optional[torch.Tensor] = None,
+        position_ids: Optional[torch.LongTensor] = None,
+        position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        past_key_values: Optional[Union[Cache, StaticBlockKVCache, RowSubsetKVCache]] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run pass 0 (`k=0`) and return `(logits, h_loop_0, anchor_e)`."""
+        normed, h_loop_0, anchor_e = self.model.forward_pass0_with_states(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            position_embeddings=position_embeddings,
+            past_key_values=past_key_values,
+        )
+        return self.lm_head(normed), h_loop_0, anchor_e
+
+    def forward_extra_loop_step(
+        self,
+        h_loop: torch.Tensor,
+        anchor_e: torch.Tensor,
+        *,
+        position_embeddings: Tuple[torch.Tensor, torch.Tensor],
+        attention_mask: Optional[torch.Tensor] = None,
+        past_key_values: Optional[Union[Cache, StaticBlockKVCache, RowSubsetKVCache]] = None,
+        num_steps: int = 1,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Run `num_steps` extra loop passes from `(h_loop, anchor_e)` and return `(logits, next_h_loop)`."""
+        normed, next_h_loop = self.model.forward_extra_loop_step(
+            h_loop=h_loop,
+            anchor_e=anchor_e,
+            position_embeddings=position_embeddings,
+            attention_mask=attention_mask,
+            past_key_values=past_key_values,
+            num_steps=num_steps,
+        )
+        return self.lm_head(normed), next_h_loop
+
+
+def compute_backbone_fingerprint(model: SDARDLoopForCausalLM) -> Dict[str, object]:
+    """Deterministic weight fingerprint of the frozen SDAR backbone (invariant to loop adapters/dtype).
+
+    Hashes key backbone tensors cast to bf16 CPU bytes so the same upstream checkpoint
+    (e.g. `JetLM/SDAR-1.7B-Chat` b4 vs `JetLM/SDAR-1.7B-Chat-b32`) always yields a unique,
+    unfakeable `backbone_sha256` regardless of loop LoRA / Parcae fusion weights.
+    """
+    n_layers = int(model.config.num_hidden_layers)
+    probe_names = [
+        "model.embed_tokens.weight",
+        "model.layers.0.self_attn.q_proj.weight",
+        f"model.layers.{n_layers // 2}.mlp.gate_proj.weight",
+        f"model.layers.{n_layers - 1}.mlp.down_proj.weight",
+        "model.norm.weight",
+        "lm_head.weight",
+    ]
+    named = dict(model.named_parameters())
+    overall = hashlib.sha256()
+    probe64 = hashlib.sha256()
+    per_tensor: Dict[str, str] = {}
+    for name in probe_names:
+        if name not in named:
+            continue
+        t = named[name].detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
+        raw = t.view(torch.int16).numpy().tobytes()
+        h = hashlib.sha256(raw).hexdigest()[:16]
+        per_tensor[name] = h
+        overall.update(name.encode("utf-8"))
+        overall.update(raw)
+        t64 = t[:64].contiguous() if t.ndim > 1 else t
+        probe64.update(name.encode("utf-8"))
+        probe64.update(t64.view(torch.int16).numpy().tobytes())
+    return {
+        "base_model_name_or_path": getattr(model.config, "base_model_name_or_path", None),
+        "backbone_sha256": overall.hexdigest()[:24],
+        "backbone_probe64_sha256": probe64.hexdigest()[:24],
+        "tensor_sha256s": per_tensor,
+    }
+
+
+def verify_expected_backbone_sha256(provenance: Dict[str, object], expected: Optional[str]) -> None:
+    """Raise RuntimeError unless `provenance` matches `expected` (full or probe64 SHA256)."""
+    if not expected:
+        return
+    exp = expected.strip().lower()
+    full_h = str(provenance.get("backbone_sha256") or "").lower()
+    probe_h = str(provenance.get("backbone_probe64_sha256") or "").lower()
+    if exp not in (full_h, probe_h):
+        raise RuntimeError(
+            f"Backbone SHA256 mismatch! Expected {exp!r}, but loaded model has "
+            f"backbone_sha256={full_h!r}, backbone_probe64_sha256={probe_h!r} "
+            f"(base_model_name_or_path={provenance.get('base_model_name_or_path')!r})."
         )
 
 
@@ -958,4 +1591,6 @@ __all__ = [
     "SDARDLoopPreTrainedModel",
     "build_block_causal_mask",
     "build_dual_stream_block_diffusion_mask",
+    "compute_backbone_fingerprint",
+    "verify_expected_backbone_sha256",
 ]

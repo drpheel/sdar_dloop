@@ -1,0 +1,17 @@
+{
+  "schedule": "v2",
+  "phase": "b",
+  "phase_step": 1600,
+  "phase_steps": 1600,
+  "global_step": 1900,
+  "completed_phases": [
+    "a",
+    "b"
+  ],
+  "depths": [
+    0,
+    1,
+    2,
+    3
+  ]
+}

@@ -12,6 +12,8 @@ build/
 checkpoints/
 hf_cache/
 results/*.ckpt
+results/from_volume/
 *.safetensors
+*.jsonl
 .DS_Store
 .qodo/

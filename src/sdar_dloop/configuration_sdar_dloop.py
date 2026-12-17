@@ -46,6 +46,9 @@ class SDARDLoopConfig(PretrainedConfig):
         default_extra_loops: int = 0,
         block_length: int = 4,
         mask_token_id: int = 151669,
+        loop_lora_rank: int = 0,
+        loop_lora_alpha: float = 32.0,
+        apply_lora_on_pass0: bool = False,
         **kwargs,
     ):
         self.vocab_size = vocab_size
@@ -82,6 +85,8 @@ class SDARDLoopConfig(PretrainedConfig):
             raise ValueError(f"default_extra_loops must be >= 0, got {default_extra_loops}")
         if block_length < 1:
             raise ValueError(f"block_length must be >= 1, got {block_length}")
+        if loop_lora_rank < 0:
+            raise ValueError(f"loop_lora_rank must be >= 0, got {loop_lora_rank}")
 
         self.loop_start = loop_start
         self.loop_end = loop_end
@@ -89,6 +94,9 @@ class SDARDLoopConfig(PretrainedConfig):
         self.default_extra_loops = default_extra_loops
         self.block_length = block_length
         self.mask_token_id = mask_token_id
+        self.loop_lora_rank = int(loop_lora_rank)
+        self.loop_lora_alpha = float(loop_lora_alpha)
+        self.apply_lora_on_pass0 = bool(apply_lora_on_pass0)
 
         if self.rope_scaling is not None and "type" in self.rope_scaling:
             self.rope_scaling["rope_type"] = self.rope_scaling["type"]

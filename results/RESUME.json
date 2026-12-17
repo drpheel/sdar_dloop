@@ -1,0 +1,31 @@
+{
+  "pod_id": "06dl7v6235n6v7",
+  "volume_id": "zu0433rmhp",
+  "checkpoint": "/workspace/checkpoints/sdar_1.7b_dloop_400/checkpoint-200",
+  "completed_steps": 200,
+  "planned_steps": 400,
+  "remaining_steps": 200,
+  "note": "checkpoint-200 is weights, tokenizer, and training_log.json. Optimizer moments are not saved. Resume loads these weights and runs the remaining 200 updates.",
+  "last_logged_step": {
+    "step": 200,
+    "epoch": 1,
+    "loss": 0.5654,
+    "loss_k0": 0.6377,
+    "loss_k1": 0.5805,
+    "loss_k2": 0.516,
+    "loss_k3": 0.5274,
+    "loss_b4": 0.3017,
+    "loss_b8": 0.4325,
+    "loss_b16": 0.6491,
+    "loss_b32": 0.8782,
+    "lr": 1.0825793454723325e-05,
+    "grad_norm": 3.0733,
+    "rho_spec_D": 0.50079,
+    "mean_D": 0.49988,
+    "mean_delta": 0.50009,
+    "elapsed_s": 2150.7
+  },
+  "resume_command": "python -u -m sdar_dloop.train --model-name-or-path /workspace/checkpoints/sdar_1.7b_dloop_400/checkpoint-200 --dataset-name Zigeng/dParallel_Dream_Distill_Data --dataset-split 'train[:-256]' --loop-start 14 --loop-end 20 --max-extra-loops 3 --default-extra-loops 1 --block-lengths 4 8 16 32 --max-seq-len 512 --effective-batch-size 64 --micro-batch-size 16 --max-steps 200 --lr 1.0825793454723325e-05 --weight-decay 0.01 --warmup-ratio 0 --bf16 --master-fp32 --gradient-checkpointing --log-every 10 --save-every 200 --output-dir /workspace/checkpoints/sdar_1.7b_dloop_400_resume",
+  "resume_lr": 1.0825793454723325e-05,
+  "resume_lr_note": "Constant lr pinned to the cosine value at step 200. Optimizer moments were not in the checkpoint, so Adam restarts. warmup_ratio 0 avoids a second warmup."
+}

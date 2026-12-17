@@ -1,0 +1,15 @@
+{
+  "input": "results/finetune_train_inputs.jsonl",
+  "output": "results/finetune_train_inputs_cleaned.jsonl",
+  "eval_prompt_sentence": "Please reason step by step, and put your final answer within \\boxed{}.",
+  "rows": 122178,
+  "actions": {
+    "already_boxed": 27907,
+    "rewritten_tail": 72587,
+    "appended_fallback": 4414,
+    "code": 17270
+  },
+  "math_rows": 104908,
+  "math_rows_missing_boxed_after_clean": 0,
+  "code_rows_unchanged": 17270
+}

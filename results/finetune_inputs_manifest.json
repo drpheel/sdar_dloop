@@ -1,0 +1,22 @@
+{
+  "dataset": "Zigeng/dParallel_Dream_Distill_Data",
+  "split": "train[:-256]",
+  "full_train_rows": 122434,
+  "split_rows": 122178,
+  "kept_rows": 122178,
+  "dropped_accept_le_0": 0,
+  "dropped_empty": 0,
+  "fields": [
+    "source_index",
+    "question",
+    "llm_response",
+    "gt_answer",
+    "llm_answer",
+    "accept"
+  ],
+  "filter": "Rows with accept <= 0 are dropped, matching extract_prompt_and_response. question and llm_response are the text pair tokenize_chat_pair trained on.",
+  "masks": "Per-step block masks were sampled during training and were not saved. Block lengths 4, 8, 16, 32 were assigned by the Latin square, not stored per row.",
+  "max_seq_len": 512,
+  "excluded_from_training": "train[-256:]",
+  "val_loss_split": "train[-128:]"
+}
