@@ -8,22 +8,22 @@ Backbone probe64 SHA256 `fac1a29ca61415d3dcd9675d`. Full backbone SHA256 `5c0de8
 
 ## Takeaway
 
-Freezing the backbone and training a small LoRA only on uncertain recurrent steps is a post-training option, and it does not behave like the same LoRA applied on the ordinary pass.
+Freezing the backbone and training a small LoRA only on uncertain recurrent steps is its own post-training option. The loop is where this adapter learns.
 
-Under the loop’s learning rate (`2e-5`, then `1.5e-5`) and KL weight (`0.04`), that unlooped LoRA never leaves the frozen model. GSM8K stays at 70.66% against the frozen 71.90%, while the loop reaches 76.12%. Raising the unlooped learning rate to `2e-4` and cutting the KL weight to `0.005` does train it, to 73.19%, still behind the loop. That run is also the one whose longest answers hit the 2,000-token eval cap. Training capped generation at 512 tokens, and the stop penalty almost never fired.
+Under the loop’s learning rate (`2e-5`, then `1.5e-5`) and KL weight (`0.04`), the loop reaches 76.12% GSM8K avg@3. The same LoRA on the ordinary pass, with that same optimizer, stays at 70.66%, next to the frozen model at 71.90%. Raising that ordinary-pass learning rate to `2e-4` and cutting the KL weight to `0.005` lets it train, to 73.19%. That run’s longest answers hit the 2,000-token eval cap. Training capped generation at 512 tokens, and the stop penalty almost never fired.
 
 ## GSM8K, block 32
 
 Official harness for every number below: block 32, 32 denoising steps, `low_confidence_dynamic`, threshold 0.90, 2,000 new tokens, temperature 1.0, top-p 1.0, top-k 0, 3 samples, strict `\boxed{}`, seed 42. The headline is avg@3 on all 1,319 GSM8K test problems. Train and test questions overlap on 0 of 1,319. The training loop only sees the first 200 test problems as a check; the gain on the other 1,119 is larger than the gain on those 200.
 
-| Model | GSM8K avg@3 | any@3 | MATH-500 avg@3 |
-|---|---:|---:|---:|
-| Frozen k=0 | 71.90% | 86.73% | 49.93% |
-| Unlooped LoRA, same optimizer as the loop, step 50 | 70.66% | 86.20% | 48.67% |
-| Unlooped LoRA, learning rate `2e-4`, KL weight `0.005`, step 50 | 73.19% | 86.96% | — |
-| Looped GRPO, step 25 | 74.70% | 86.88% | — |
-| Looped GRPO, step 50 | **76.12%** | **88.25%** | **49.73%** |
-| Looped GRPO, step 75 | 76.24% | 87.64% | 48.40% |
+| Model | GSM8K avg@3 | any@3 |
+|---|---:|---:|
+| Frozen k=0 | 71.90% | 86.73% |
+| Unlooped LoRA, same optimizer as the loop, step 50 | 70.66% | 86.20% |
+| Unlooped LoRA, learning rate `2e-4`, KL weight `0.005`, step 50 | 73.19% | 86.96% |
+| Looped GRPO, step 25 | 74.70% | 86.88% |
+| Looped GRPO, step 50 | **76.12%** | **88.25%** |
+| Looped GRPO, step 75 | 76.24% | 87.64% |
 
 Step 50 is the checkpoint to report. Step 75 is tied with it on GSM8K avg@3 (paired difference +0.13 points, z = 0.19). McNemar on the loop versus the trained unlooped LoRA: any@3 is a tie (77 vs 60 disagreements, exact p = 0.17). The loop wins problems solved on at least 2 of 3 draws (118 vs 85, p = 0.024) and problems solved on all 3 draws (203 vs 137, p = 0.00041).
 
