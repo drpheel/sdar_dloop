@@ -70,7 +70,9 @@ Parcae-SDAR also answers in fewer tokens, 248 down to 213. The cost is latency, 
 
 ## Next steps
 
-The GSM8K gain stopped at the edge of the training distribution. A next training run should mix in harder problems, including MATH, and give the stop penalty a horizon long enough that the model practices ending an answer past 512 tokens. The step-50 checkpoint is the right place to start from.
+The reported Parcae-SDAR run always loops only when a step is under 0.90 confidence, and it allows at most two extra passes. Nothing in the results separates those choices from the LoRA itself. The missing comparison is the same LoRA and the same optimizer, with the trigger turned off so every denoising step gets an extra pass, and with the cap set to one pass and to more than two. Until those runs exist, the uncertainty trigger and the pass count are part of the recipe, and they are still untested as the reason the GSM8K gain appeared.
+
+The GSM8K gain also stopped at the edge of the training distribution. A next training run should mix in harder problems, including MATH, and give the stop penalty a horizon long enough that the model practices ending an answer past 512 tokens. The step-50 checkpoint is the right place to start from.
 
 On the inference side, the open question is how to keep the second look and pay less for it. The loop already skips confident steps. Fusing those extra passes, triggering them less often, or caching more of the frozen pass would be how the 0.54 second latency moves back toward the frozen model's 0.31 seconds.
 
