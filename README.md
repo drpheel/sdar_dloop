@@ -64,7 +64,7 @@ The ordinary-pass LoRA shows the other side of editing the only pass. With the l
 
 A Parcae loop is a potentially viable way to fine-tune a block-diffusion model. The backbone stays frozen, and a small LoRA learns only on a second latent pass that runs when a denoising step is uncertain.
 
-On GSM8K, that is worth 4.2 points of avg@3 at step 50, from 71.90% to 76.12%, with the same harness as the frozen model. The gain is consistency: McNemar's test finds a tie on solving a problem at least once, and a real lead on solving it in two or three of the three draws. The same LoRA on the ordinary pass, with the loop's learning rate and KL weight, stays next to the frozen model at 70.66%. The LoRA is what learns. The loop is the mechanism that applies it, and only on the uncertain steps.
+On GSM8K, that is worth 4.2 points of avg@3 at step 50, from 71.90% to 76.12%, with the same harness as the frozen model. The same LoRA on the ordinary pass, with the loop's learning rate and KL weight, stays next to the frozen model at 70.66%. Raising that ordinary-pass learning rate to `2e-4` and cutting the KL weight to `0.005` lets the LoRA train, and it reaches 73.19%. Parcae-SDAR at 76.12% is still ahead of that trained control. McNemar's test on those two models finds a tie on solving a problem at least once, and a real lead for Parcae-SDAR on solving it in two or three of the three draws. The LoRA is what learns. The loop is the mechanism that applies it, and only on the uncertain steps.
 
 Parcae-SDAR also answers in fewer tokens, 248 down to 213. The cost is latency, 0.31 seconds to 0.54 seconds, because the extra pass is another forward. The GSM8K gain did not carry over to MATH-500, where step 50 stays level with the frozen model at about 50% avg@3.
 
