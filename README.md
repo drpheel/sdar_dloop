@@ -1,4 +1,4 @@
-# SDAR + dLoop
+# Parcae-SDAR
 
 A looping block-diffusion model, that only loops when the model is unsure.
 
@@ -31,9 +31,9 @@ Every number below uses one harness. Block length 32, 32 denoising steps, `low_c
 | Frozen model | 71.90% | 86.73% | 247.8 | 0.31 s |
 | Ordinary-pass LoRA, loop's optimizer, step 50 | 70.66% | 86.20% | 246.9 | 0.34 s |
 | Ordinary-pass LoRA, higher learning rate, step 50 | 73.19% | 86.96% | 261.3 | 0.69 s |
-| Loop, step 25 | 74.70% | 86.88% | 217.1 | 0.55 s |
-| Loop, step 50 | **76.12%** | **88.25%** | **212.8** | **0.54 s** |
-| Loop, step 75 | 76.24% | 87.64% | 202.3 | 0.53 s |
+| Parcae-SDAR, step 25 | 74.70% | 86.88% | 217.1 | 0.55 s |
+| Parcae-SDAR, step 50 | **76.12%** | **88.25%** | **212.8** | **0.54 s** |
+| Parcae-SDAR, step 75 | 76.24% | 87.64% | 202.3 | 0.53 s |
 
 Step 50 is the checkpoint to cite. Step 75 lands in the same place: the paired GSM8K difference is +0.13 points (z = 0.19). At step 50 the loop fires on 46% of denoising steps, about 0.88 extra passes per step. Raw tokens per forward move from 2.51 on the frozen model to 2.19. Counting the extra forwards, tokens per model call are 1.52.
 
@@ -43,9 +43,9 @@ The GSM8K gain did not generalize to MATH-500. At the step-50 checkpoint the loo
 
 JSON for each GSM8K row is in `results/b32_gsm8k/`. The weights are on Hugging Face:
 
-- [loop step 25](https://huggingface.co/ameyades/sdar-dloop-b32-gsm8k-loop-step25)
-- [loop step 50](https://huggingface.co/ameyades/sdar-dloop-b32-gsm8k-loop-step50)
-- [loop step 75](https://huggingface.co/ameyades/sdar-dloop-b32-gsm8k-loop-step75)
+- [Parcae-SDAR, step 25](https://huggingface.co/ameyades/parcae-sdar-b32-gsm8k-step25)
+- [Parcae-SDAR, step 50](https://huggingface.co/ameyades/parcae-sdar-b32-gsm8k-step50)
+- [Parcae-SDAR, step 75](https://huggingface.co/ameyades/parcae-sdar-b32-gsm8k-step75)
 - [ordinary-pass LoRA, loop's optimizer](https://huggingface.co/ameyades/sdar-dloop-b32-gsm8k-unlooped-matched-step50)
 - [ordinary-pass LoRA, higher learning rate, step 25](https://huggingface.co/ameyades/sdar-dloop-b32-gsm8k-unlooped-tuned-step25)
 - [ordinary-pass LoRA, higher learning rate, step 50](https://huggingface.co/ameyades/sdar-dloop-b32-gsm8k-unlooped-tuned-step50)
