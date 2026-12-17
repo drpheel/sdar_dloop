@@ -60,6 +60,14 @@ That second look costs wall-clock time. Latency goes from 0.31 seconds to 0.54 s
 
 The ordinary-pass LoRA shows the other side of editing the only pass. With the loop's optimizer it stays on the frozen model. With a larger step size it reaches 73.19%, and its longest answers run into the 2,000-token cap. The loop keeps the original pass, including the decision to stop, and puts the new capacity on the uncertain steps.
 
+## Key takeaways
+
+A Parcae loop is a potentially viable way to fine-tune a block-diffusion model. The backbone stays frozen, and a small LoRA learns only on a second latent pass that runs when a denoising step is uncertain.
+
+On GSM8K, that is worth 4.2 points of avg@3 at step 50, from 71.90% to 76.12%, with the same harness as the frozen model. The gain is consistency: McNemar's test finds a tie on solving a problem at least once, and a real lead on solving it in two or three of the three draws. The same LoRA on the ordinary pass, with the loop's learning rate and KL weight, stays next to the frozen model at 70.66%. The loop is the part that learns.
+
+Parcae-SDAR also answers in fewer tokens, 248 down to 213. The cost is latency, 0.31 seconds to 0.54 seconds, because the extra pass is another forward. The GSM8K gain did not carry over to MATH-500, where step 50 stays level with the frozen model at about 50% avg@3.
+
 ## Next steps
 
 The GSM8K gain stopped at the edge of the training distribution. A next training run should mix in harder problems, including MATH, and give the stop penalty a horizon long enough that the model practices ending an answer past 512 tokens. The step-50 checkpoint is the right place to start from.
