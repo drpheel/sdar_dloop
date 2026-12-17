@@ -1,6 +1,6 @@
 # SDAR + dLoop
 
-Post-training for [SDAR](https://arxiv.org/abs/2510.06303) block diffusion: freeze `JetLM/SDAR-1.7B-Chat-b32` and train a small loop adapter with on-policy GRPO. The adapter is a rank-32 LoRA on layers 14–19. It runs only on an extra latent pass, and only when a block-denoising step is uncertain. The pass-0 backbone stays frozen.
+Post-training for [SDAR](https://arxiv.org/abs/2510.06303) block diffusion, using recurrent latent refinement from [dLoop](https://arxiv.org/abs/2611.26275): freeze `JetLM/SDAR-1.7B-Chat-b32` and train a small loop adapter with on-policy GRPO. The adapter is a rank-32 LoRA on layers 14–19. It runs only on an extra latent pass, and only when a block-denoising step is uncertain. The pass-0 backbone stays frozen.
 
 Parcae’s mix gate is initialized near the frozen model, `0.05` of the loop state plus `0.95` of the anchor. It does not move during training (`D` stays `0.050`). A 50/50 mix at step 0 costs about 11 GSM8K points. The learned weights are the loop LoRA.
 
