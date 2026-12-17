@@ -56,7 +56,7 @@ The folder `checkpoint-step-25` in the step-50 repo is step 25 of the second tra
 
 The loop spends fewer tokens. Mean length falls from 248 to 213, and both the middle and the tail of the length distribution get shorter. The model is buying accuracy with selective depth: a second look on the steps it is unsure about, and a shorter finished answer.
 
-That second look costs wall-clock time. Latency goes from 0.31 seconds to 0.54 seconds per sample, because each triggered step is another forward through the top of the network. Total tokens improve. Tokens per second of waiting do not.
+That second look costs wall-clock time. Latency goes from 0.31 seconds to 0.54 seconds per sample, because each triggered step is another forward through the top of the network.
 
 The ordinary-pass LoRA shows the other side of editing the only pass. With the loop's optimizer it stays on the frozen model. With a larger step size it reaches 73.19%, and its longest answers run into the 2,000-token cap. The loop keeps the original pass, including the decision to stop, and puts the new capacity on the uncertain steps.
 
