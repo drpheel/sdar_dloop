@@ -1,6 +1,6 @@
 # SDAR + dLoop
 
-A small loop, trained on top of a frozen block-diffusion model, that looks again only when the model is unsure.
+A looping block-diffusion model, that only loops when the model is unsure.
 
 ## What this experiment is
 
