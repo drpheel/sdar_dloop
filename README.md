@@ -81,6 +81,5 @@ On the inference side, the open question is how to keep the second look and pay 
 - `src/sdar_dloop/` — model, block-diffusion generation, GRPO (`grpo.py`), and eval
 - `tests/test_sdar_dloop.py` — backbone hash, GRPO replay, and the ordinary-pass LoRA gradient
 - `results/b32_gsm8k/` — harness JSON and training logs for the table above
-- `GSM8K_B32_EXPERIMENT_PLAN.md`, `B32_GRPO_PLAN_AND_POSTMORTEM.md`, `EXPERIMENT_STATUS_AND_HANDOFF.md` — how the runs were set up
 
 Local checkpoints and `*.safetensors` are gitignored.
