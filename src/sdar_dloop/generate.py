@@ -1458,6 +1458,10 @@ def main() -> None:
     p.add_argument("--confidence-threshold", type=float, default=0.85)
     p.add_argument("--strategy", type=str, default="dloop_dynamic", choices=["dloop_dynamic", "low_confidence_dynamic", "low_confidence_static", "sequential"])
     p.add_argument("--temperature", type=float, default=0.0)
+    p.add_argument("--top-k", type=int, default=0)
+    p.add_argument("--top-p", type=float, default=1.0)
+    p.add_argument("--adaptive-loop", action="store_true", help="Run extra passes only when pass 0 is below the confidence threshold.")
+    p.add_argument("--adaptive-accept-rule", type=str, default="overwrite", choices=["overwrite", "monotone"])
     p.add_argument("--dtype", type=str, default="bfloat16", choices=["bfloat16", "float16", "float32"])
     p.add_argument("--device", type=str, default=None)
     args = p.parse_args()
@@ -1496,7 +1500,11 @@ def main() -> None:
         confidence_threshold=args.confidence_threshold,
         remasking_strategy=args.strategy,
         temperature=args.temperature,
+        top_k=args.top_k,
+        top_p=args.top_p,
         stopping_token_ids=stop_ids,
+        adaptive_loop=args.adaptive_loop,
+        adaptive_accept_rule=args.adaptive_accept_rule,
     )
 
     decoded = tokenizer.decode(res.generated_ids, skip_special_tokens=False)

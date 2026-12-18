@@ -76,6 +76,58 @@ The GSM8K gain also stopped at the edge of the training distribution. A next tra
 
 On the inference side, the open question is how to keep the second look and pay less for it. The loop already skips confident steps. Fusing those extra passes, triggering them less often, or caching more of the frozen pass would be how the 0.54 second latency moves back toward the frozen model's 0.31 seconds.
 
+## Run a model
+
+Parcae-SDAR is not a stock Hugging Face `generate()` model. Decoding is block diffusion, and the loop turns on inside this repository. The checkpoints on Hugging Face are the weights. This package is the engine. A single sample needs a GPU with about 8 GB of memory. bfloat16 is the dtype used in the reported runs.
+
+The commands below are Parcae-SDAR step 50, with the same decoding choices as the GSM8K harness: block 32, the uncertainty trigger, at most two extra passes, threshold 0.90, and `low_confidence_dynamic`. Temperature 0 writes one greedy answer. Temperature 1.0 is what the three reported samples used. For an ordinary-pass LoRA checkpoint, drop `--adaptive-loop` and set `--num-extra-loops 0`. The checkpoint config already applies that LoRA on the first pass.
+
+### Locally
+
+Install PyTorch for your CUDA version from [pytorch.org](https://pytorch.org/get-started/locally/), then:
+
+```bash
+git clone https://github.com/drpheel/sdar_dloop.git
+cd sdar_dloop
+pip install -e .
+
+python -m sdar_dloop.generate \
+  --model-dir ameyades/parcae-sdar-b32-gsm8k-step50 \
+  --num-extra-loops 2 \
+  --adaptive-loop \
+  --block-length 32 \
+  --denoising-steps 32 \
+  --confidence-threshold 0.90 \
+  --strategy low_confidence_dynamic \
+  --max-new-tokens 512 \
+  --temperature 0 \
+  --device cuda
+```
+
+The first run downloads the checkpoint from Hugging Face. A login is only needed if the download is rate limited: `huggingface-cli login`. CPU works for a short prompt if you pass `--device cpu --dtype float32`. It is slow.
+
+### Docker, on any GPU machine
+
+The image contains the engine, not the weights. Build it once, then run it wherever Docker can see a GPU. That includes a local machine, RunPod, Lambda, Vast, or another cloud VM. The host needs [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) so `--gpus all` reaches the card.
+
+```bash
+docker build -t parcae-sdar .
+
+docker run --gpus all parcae-sdar \
+  --model-dir ameyades/parcae-sdar-b32-gsm8k-step50 \
+  --num-extra-loops 2 \
+  --adaptive-loop \
+  --block-length 32 \
+  --denoising-steps 32 \
+  --confidence-threshold 0.90 \
+  --strategy low_confidence_dynamic \
+  --max-new-tokens 512 \
+  --temperature 0 \
+  --device cuda
+```
+
+Swap the `--model-dir` value for any other checkpoint in the table. Add `--prompt "..."` to ask a different question.
+
 ## Code
 
 - `src/sdar_dloop/` — model, block-diffusion generation, GRPO (`grpo.py`), and eval

@@ -1,0 +1,9 @@
+.git
+.venv
+checkpoints
+results
+hf_cache
+**/__pycache__
+**/*.safetensors
+.pytest_cache
+.qodo
