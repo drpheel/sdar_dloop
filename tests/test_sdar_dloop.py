@@ -829,6 +829,75 @@ def test_adaptive_loop_batched_matches_single_row_and_boundaries(blk_len: int) -
         assert rb.Candidate_flips == rs.Candidate_flips
 
 
+def test_random_loop_trigger_boundaries_and_batch_parity() -> None:
+    torch.manual_seed(7)
+    cfg = _make_tiny_config()
+    model = SDARDLoopForCausalLM(cfg).eval()
+    prompts = [
+        torch.randint(2, 200, (6,)),
+        torch.randint(2, 200, (10,)),
+        torch.randint(2, 200, (6,)),
+    ]
+    common = dict(
+        num_extra_loops=2,
+        max_new_tokens=16,
+        block_length=4,
+        confidence_threshold=0.90,
+        adaptive_loop=True,
+        loop_gate_threshold=0.90,
+        adaptive_accept_rule="overwrite",
+        loop_trigger="random",
+        loop_trigger_seed=42,
+    )
+
+    never = dloop_block_diffusion_generate_batch(model, prompts, loop_trigger_prob=0.0, **common)
+    k0 = dloop_block_diffusion_generate_batch(
+        model, prompts, num_extra_loops=0, max_new_tokens=16, block_length=4,
+        confidence_threshold=0.90, adaptive_loop=False,
+    )
+    for r_n, r_0 in zip(never, k0):
+        assert r_n.generated_ids == r_0.generated_ids
+        assert r_n.extra_loop_passes == 0
+        assert r_n.loop_triggered_steps == 0
+
+    always = dloop_block_diffusion_generate_batch(model, prompts, loop_trigger_prob=1.0, **common)
+    for row in always:
+        assert row.loop_triggered_steps == row.denoising_steps
+        assert row.extra_loop_passes >= row.denoising_steps
+
+    batched = dloop_block_diffusion_generate_batch(model, prompts, loop_trigger_prob=0.5, **common)
+    serial = [
+        dloop_block_diffusion_generate(model, p.unsqueeze(0), loop_trigger_prob=0.5, **common)
+        for p in prompts
+    ]
+    for rb, rs in zip(batched, serial):
+        assert rb.generated_ids == rs.generated_ids
+        assert rb.denoising_steps == rs.denoising_steps
+        assert rb.extra_loop_passes == rs.extra_loop_passes
+        assert rb.loop_triggered_steps == rs.loop_triggered_steps
+
+    # Official harness uses low_confidence_dynamic and batched decode. The same
+    # prompt must keep the same random-loop decisions when its batch neighbors change.
+    torch.manual_seed(11)
+    p0 = torch.randint(2, 200, (6,))
+    p1 = torch.randint(2, 200, (10,))
+    lcd = dict(common, remasking_strategy="low_confidence_dynamic", loop_trigger_prob=0.5)
+    alone = dloop_block_diffusion_generate_batch(model, [p0], **lcd)[0]
+    paired = dloop_block_diffusion_generate_batch(model, [p0, p1], **lcd)[0]
+    assert alone.generated_ids == paired.generated_ids
+    assert alone.loop_triggered_steps == paired.loop_triggered_steps
+    assert alone.extra_loop_passes == paired.extra_loop_passes
+
+    always = dloop_block_diffusion_generate_batch(
+        model, prompts, num_extra_loops=2, max_new_tokens=16, block_length=4,
+        confidence_threshold=0.90, adaptive_loop=False,
+    )
+    for row in always:
+        assert row.loop_triggered_steps == row.denoising_steps
+        assert row.extra_loop_passes == row.denoising_steps * 2
+        assert row.extra_coda_passes == row.denoising_steps * 2
+
+
 def test_sampled_draws_share_one_distribution_confidence() -> None:
     """Keep-if-surer must compare max probability, not the sampled token's probability."""
     logits = torch.tensor([[2.0, 1.2, 0.1, -1.0]])

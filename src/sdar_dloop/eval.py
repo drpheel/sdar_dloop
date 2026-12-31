@@ -20,7 +20,13 @@ from tqdm import tqdm
 from transformers import AutoTokenizer, GenerationConfig
 
 from .data import BlockDiffusionCollator, SDARBlockDiffusionDataset
-from .generate import dloop_block_diffusion_generate, dloop_block_diffusion_generate_batch
+from .generate import (
+    LOOP_TRIGGER_CONFIDENCE,
+    LOOP_TRIGGER_RANDOM,
+    dloop_block_diffusion_generate,
+    dloop_block_diffusion_generate_batch,
+    validate_loop_trigger,
+)
 from .modeling_sdar_dloop import (
     SDARDLoopForCausalLM,
     compute_backbone_fingerprint,
@@ -356,6 +362,9 @@ def evaluate_single_setting(
     adaptive_loop: bool = False,
     loop_gate_threshold: Optional[float] = None,
     adaptive_accept_rule: str = "overwrite",
+    loop_trigger: str = LOOP_TRIGGER_CONFIDENCE,
+    loop_trigger_prob: float = 1.0,
+    loop_trigger_seed: int = 42,
     num_samples: int = 1,
     temperature: float = 0.0,
     top_k: int = 0,
@@ -392,11 +401,16 @@ def evaluate_single_setting(
         mode_tag = "multi[" + ",".join(s["label"] for s in draw_schedule) + "]"
     else:
         n_samples = max(1, int(num_samples))
-        mode_tag = (
-            f"adaptive<={num_extra_loops}(g={confidence_threshold if loop_gate_threshold is None else loop_gate_threshold},{adaptive_accept_rule})"
-            if adaptive_loop
-            else f"k={num_extra_loops}"
-        )
+        if adaptive_loop and loop_trigger == LOOP_TRIGGER_RANDOM:
+            mode_tag = (
+                f"random<={num_extra_loops}(p={loop_trigger_prob:.4f},seed={loop_trigger_seed},{adaptive_accept_rule})"
+            )
+        elif adaptive_loop:
+            mode_tag = (
+                f"adaptive<={num_extra_loops}(g={confidence_threshold if loop_gate_threshold is None else loop_gate_threshold},{adaptive_accept_rule})"
+            )
+        else:
+            mode_tag = f"k={num_extra_loops}"
     desc = f"{task} | B={eff_blk} | {mode_tag} | tau={confidence_threshold}"
     if n_samples > 1 or temperature > 0.0:
         desc = f"{desc} | samples={n_samples} | temp={temperature}"
@@ -432,6 +446,7 @@ def evaluate_single_setting(
             sample_desc = desc if n_samples == 1 else f"{desc} | draw {sample_i + 1}/{n_samples}"
         scored: List[Optional[tuple]] = [None] * len(examples)
         bar = tqdm(total=len(examples), desc=sample_desc, dynamic_ncols=True)
+        draw_trigger_seed = int(loop_trigger_seed) + int(sample_i) * 10007
         for start in range(0, len(ordered), decode_batch_size):
             chunk = ordered[start : start + decode_batch_size]
             if (
@@ -452,6 +467,9 @@ def evaluate_single_setting(
                     adaptive_loop=draw_adaptive,
                     loop_gate_threshold=draw_gate,
                     adaptive_accept_rule=draw_rule,
+                    loop_trigger=loop_trigger if draw_adaptive else LOOP_TRIGGER_CONFIDENCE,
+                    loop_trigger_prob=loop_trigger_prob,
+                    loop_trigger_seed=draw_trigger_seed,
                     temperature=temperature,
                     top_k=top_k,
                     top_p=top_p,
@@ -474,6 +492,9 @@ def evaluate_single_setting(
                         adaptive_loop=draw_adaptive,
                         loop_gate_threshold=draw_gate,
                         adaptive_accept_rule=draw_rule,
+                        loop_trigger=loop_trigger if draw_adaptive else LOOP_TRIGGER_CONFIDENCE,
+                        loop_trigger_prob=loop_trigger_prob,
+                        loop_trigger_seed=draw_trigger_seed,
                     )
                     for i in chunk
                 ]
@@ -591,6 +612,9 @@ def evaluate_single_setting(
         "num_extra_loops": num_extra_loops,
         "adaptive_loop": adaptive_loop,
         "adaptive_accept_rule": adaptive_accept_rule if adaptive_loop else None,
+        "loop_trigger": loop_trigger if adaptive_loop else None,
+        "loop_trigger_prob": float(loop_trigger_prob) if adaptive_loop and loop_trigger == LOOP_TRIGGER_RANDOM else None,
+        "loop_trigger_seed": int(loop_trigger_seed) if adaptive_loop and loop_trigger == LOOP_TRIGGER_RANDOM else None,
         "loop_gate_threshold": (
             float(confidence_threshold if loop_gate_threshold is None else loop_gate_threshold)
             if adaptive_loop
@@ -761,6 +785,9 @@ def main() -> None:
     p.add_argument("--adaptive-loop", action="store_true", help="Commit immediately at k=0 when confident; only run up to k extra loops when pass 0 falls below gate threshold.")
     p.add_argument("--loop-gate-threshold", type=float, default=None, help="Optional confidence gate threshold for --adaptive-loop (defaults to each run's --thresholds value).")
     p.add_argument("--adaptive-accept-rule", type=str, default="overwrite", choices=["overwrite", "monotone"], help="How triggered extra loops update slot predictions: 'overwrite' replaces all slots; 'monotone' protects pass-0 confident slots and accepts only strictly higher-confidence updates.")
+    p.add_argument("--loop-trigger", type=str, default="confidence", choices=["confidence", "random"], help="Start extra loops from the confidence gate, or from a compute-matched random draw. Remasking still uses --thresholds.")
+    p.add_argument("--loop-trigger-prob", type=float, default=0.4622, help="Bernoulli probability for --loop-trigger random. Default matches the step-50 GSM8K trigger rate.")
+    p.add_argument("--loop-trigger-seed", type=int, default=42, help="Seed for the random loop trigger. Independent of --seed token sampling.")
     p.add_argument("--optimize-inference", action="store_true", help="Apply lossless inference-only weight packing (fused QKV and Gate+Up) and TF32 matmul flags.")
     p.add_argument("--tokenizer-dir", type=str, default=None, help="Optional tokenizer directory (defaults to --model-dir).")
     p.add_argument("--resume", action="store_true", help="Reuse val_loss and completed (B, tau, k) runs from an existing output_json.")
@@ -823,6 +850,15 @@ def main() -> None:
     elif parsed_schedule is not None:
         args.num_samples = len(parsed_schedule)
 
+    if args.loop_trigger == LOOP_TRIGGER_RANDOM and not args.adaptive_loop:
+        raise ValueError("--loop-trigger random requires --adaptive-loop")
+    if args.adaptive_loop:
+        validate_loop_trigger(
+            args.loop_trigger,
+            args.loop_trigger_prob,
+            adaptive_loop=True,
+            num_extra_loops=max(args.extra_loops) if args.extra_loops else 0,
+        )
     if args.seed is not None:
         torch.manual_seed(args.seed)
         if torch.cuda.is_available():
@@ -894,6 +930,9 @@ def main() -> None:
                 bool(s.get("adaptive_loop", False)),
                 None if s.get("loop_gate_threshold") is None else round(float(s["loop_gate_threshold"]), 6),
                 s.get("adaptive_accept_rule") if s.get("adaptive_loop", False) else None,
+                s.get("loop_trigger") if s.get("adaptive_loop", False) else None,
+                None if s.get("loop_trigger_prob") is None else round(float(s["loop_trigger_prob"]), 6),
+                s.get("loop_trigger_seed"),
                 sched_key,
             ))
         print(
@@ -930,7 +969,18 @@ def main() -> None:
                     gate_val = None if not args.adaptive_loop else round(float(tau if args.loop_gate_threshold is None else args.loop_gate_threshold), 6)
                     rule_val = args.adaptive_accept_rule if args.adaptive_loop else None
                 for k in k_list:
-                    run_key = (int(b_len), round(float(tau), 6), int(k), eff_adaptive, gate_val, rule_val, sched_key)
+                    run_key = (
+                        int(b_len),
+                        round(float(tau), 6),
+                        int(k),
+                        eff_adaptive,
+                        gate_val,
+                        rule_val,
+                        args.loop_trigger if eff_adaptive else None,
+                        None if not (eff_adaptive and args.loop_trigger == LOOP_TRIGGER_RANDOM) else round(float(args.loop_trigger_prob), 6),
+                        args.loop_trigger_seed if (eff_adaptive and args.loop_trigger == LOOP_TRIGGER_RANDOM) else None,
+                        sched_key,
+                    )
                     if run_key in done_keys:
                         print(f"[eval] Skipping completed B={b_len} tau={tau} k={k} adaptive={eff_adaptive} rule={rule_val} sched={sched_key}", flush=True)
                         continue
@@ -950,6 +1000,9 @@ def main() -> None:
                         adaptive_loop=eff_adaptive,
                         loop_gate_threshold=args.loop_gate_threshold,
                         adaptive_accept_rule=rule_val or args.adaptive_accept_rule,
+                        loop_trigger=args.loop_trigger if eff_adaptive else LOOP_TRIGGER_CONFIDENCE,
+                        loop_trigger_prob=args.loop_trigger_prob,
+                        loop_trigger_seed=args.loop_trigger_seed if args.loop_trigger_seed is not None else (args.seed or 42),
                         num_samples=args.num_samples,
                         temperature=args.temperature,
                         top_k=args.top_k,

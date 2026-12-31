@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import math
+import random
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
@@ -15,6 +16,47 @@ from transformers import AutoTokenizer, GenerationConfig
 from transformers.cache_utils import DynamicCache
 
 from .modeling_sdar_dloop import RowSubsetKVCache, SDARDLoopForCausalLM, StaticBlockKVCache
+
+LOOP_TRIGGER_CONFIDENCE = "confidence"
+LOOP_TRIGGER_RANDOM = "random"
+_LOOP_TRIGGERS = (LOOP_TRIGGER_CONFIDENCE, LOOP_TRIGGER_RANDOM)
+
+
+def validate_loop_trigger(
+    loop_trigger: str,
+    loop_trigger_prob: float,
+    *,
+    adaptive_loop: bool,
+    num_extra_loops: int,
+) -> str:
+    """Normalize the extra-pass start rule. Remasking still uses `confidence_threshold`."""
+    trigger = str(loop_trigger)
+    if trigger not in _LOOP_TRIGGERS:
+        raise ValueError(f"loop_trigger must be 'confidence' or 'random', got {loop_trigger!r}")
+    if trigger == LOOP_TRIGGER_RANDOM:
+        if not adaptive_loop or int(num_extra_loops) <= 0:
+            raise ValueError("random loop trigger requires adaptive_loop=True and num_extra_loops > 0")
+        if not (0.0 <= float(loop_trigger_prob) <= 1.0):
+            raise ValueError(f"loop_trigger_prob must be in [0, 1], got {loop_trigger_prob}")
+    return trigger
+
+
+def loop_trigger_row_seed(prompt_ids: torch.Tensor, base_seed: int) -> int:
+    """Stable per-prompt seed so batched decode does not change which steps loop."""
+    h = (int(base_seed) + 0x9E3779B9) & 0xFFFFFFFF
+    for tok in prompt_ids.detach().to("cpu").view(-1).tolist():
+        h = (h * 1664525 + int(tok) + 1013904223) & 0xFFFFFFFF
+    return int(h)
+
+
+def random_loop_should_trigger(row_seed: int, denoise_ord: int, prob: float) -> bool:
+    """Bernoulli start decision for one denoising step. Independent of token sampling.
+
+    `denoise_ord` is the row's own step count so far. Absolute block index would
+    change under batched left-padding, and eval can decode a leftover row alone.
+    """
+    mixed = (int(row_seed) ^ ((int(denoise_ord) + 1) * 0x85EBCA6B)) & 0xFFFFFFFF
+    return random.Random(mixed).random() < float(prob)
 
 
 @dataclass
@@ -525,10 +567,19 @@ def dloop_block_diffusion_generate(
     adaptive_loop: bool = False,
     loop_gate_threshold: Optional[float] = None,
     adaptive_accept_rule: str = "overwrite",
+    loop_trigger: str = LOOP_TRIGGER_CONFIDENCE,
+    loop_trigger_prob: float = 1.0,
+    loop_trigger_seed: int = 42,
 ) -> GenerationResult:
     """Generate tokens using SDAR block-causal KV caching and dLoop recurrent latent refinement."""
     if adaptive_accept_rule not in ("overwrite", "monotone"):
         raise ValueError(f"adaptive_accept_rule must be 'overwrite' or 'monotone', got {adaptive_accept_rule!r}")
+    loop_trigger = validate_loop_trigger(
+        loop_trigger,
+        loop_trigger_prob,
+        adaptive_loop=adaptive_loop,
+        num_extra_loops=num_extra_loops,
+    )
     model.eval()
     device = input_ids.device
     if input_ids.dim() == 1:
@@ -595,6 +646,7 @@ def dloop_block_diffusion_generate(
     slots_changed = 0
     accept_conf_gain = 0.0
     gate_tau = float(confidence_threshold if loop_gate_threshold is None else loop_gate_threshold)
+    trigger_seed = loop_trigger_row_seed(input_ids[0], loop_trigger_seed)
     flips_gpu = torch.zeros((), dtype=torch.long, device=device)
 
     if prefill_length > 0:
@@ -658,7 +710,13 @@ def dloop_block_diffusion_generate(
                         remaining_steps=max_steps_this_blk - step_idx,
                     )
                     n_above = ((pred_conf >= gate_tau) & candidates).sum(dim=-1)
-                    if bool((n_above < min_commit).item()):
+                    if loop_trigger == LOOP_TRIGGER_RANDOM:
+                        should_loop = random_loop_should_trigger(
+                            trigger_seed, denoise_steps, loop_trigger_prob
+                        )
+                    else:
+                        should_loop = bool((n_above < min_commit).item())
+                    if should_loop:
                         loop_triggered_steps += 1
                         pass0_confident = pred_max >= confidence_threshold
                         cur_h = h_loop
@@ -735,6 +793,9 @@ def dloop_block_diffusion_generate(
                         top_p=top_p,
                     )
                     extra_loop_passes += num_extra_loops
+                    extra_coda_passes += num_extra_loops
+                    if num_extra_loops > 0:
+                        loop_triggered_steps += 1
             denoise_steps += 1
 
             # Count top-1 candidate flips on slots remaining uncommitted across consecutive steps
@@ -958,6 +1019,9 @@ def dloop_block_diffusion_generate_batch(
     adaptive_loop: bool = False,
     loop_gate_threshold: Optional[float] = None,
     adaptive_accept_rule: str = "overwrite",
+    loop_trigger: str = LOOP_TRIGGER_CONFIDENCE,
+    loop_trigger_prob: float = 1.0,
+    loop_trigger_seed: int = 42,
     temperature: float = 0.0,
     top_k: int = 0,
     top_p: float = 1.0,
@@ -973,6 +1037,12 @@ def dloop_block_diffusion_generate_batch(
     """
     if adaptive_accept_rule not in ("overwrite", "monotone"):
         raise ValueError(f"adaptive_accept_rule must be 'overwrite' or 'monotone', got {adaptive_accept_rule!r}")
+    loop_trigger = validate_loop_trigger(
+        loop_trigger,
+        loop_trigger_prob,
+        adaptive_loop=adaptive_loop,
+        num_extra_loops=num_extra_loops,
+    )
     if remasking_strategy not in ("dloop_dynamic", "low_confidence_dynamic", "low_confidence_static"):
         raise ValueError(
             "dloop_block_diffusion_generate_batch supports 'dloop_dynamic', "
@@ -1062,6 +1132,7 @@ def dloop_block_diffusion_generate_batch(
     changed_gpu = torch.zeros(bsz, dtype=torch.long, device=device)
     gain_gpu = torch.zeros(bsz, dtype=torch.float32, device=device)
     gate_tau = float(confidence_threshold if loop_gate_threshold is None else loop_gate_threshold)
+    trigger_seeds = [loop_trigger_row_seed(row, loop_trigger_seed) for row in prompts]
     kv_commits = [0] * bsz
     generated_end = list(prompt_end_row)
     stopped = [False] * bsz
@@ -1152,7 +1223,19 @@ def dloop_block_diffusion_generate_batch(
                         )
                         min_commit_act = torch.minimum(min_commit_act, num_u_act)
                     n_above_act = ((act_conf >= gate_tau) & candidates_act).sum(dim=-1)
-                    need_rel = (n_above_act < min_commit_act).nonzero(as_tuple=False).squeeze(-1)
+                    if loop_trigger == LOOP_TRIGGER_RANDOM:
+                        random_rel = [
+                            rel
+                            for rel, global_i in enumerate(active_idx.tolist())
+                            if random_loop_should_trigger(
+                                trigger_seeds[int(global_i)],
+                                int(steps_gpu[int(global_i)].item()),
+                                loop_trigger_prob,
+                            )
+                        ]
+                        need_rel = torch.tensor(random_rel, device=device, dtype=torch.long)
+                    else:
+                        need_rel = (n_above_act < min_commit_act).nonzero(as_tuple=False).squeeze(-1)
                     if int(need_rel.numel()) > 0:
                         triggered_gpu[active_idx.index_select(0, need_rel)] += 1
                         pass0_conf_act = act_max >= confidence_threshold
@@ -1268,6 +1351,9 @@ def dloop_block_diffusion_generate_batch(
                             step_active, torch.full_like(act_win_k, num_extra_loops), act_win_k
                         )
                     extra_loops_gpu[active_idx] += num_extra_loops
+                    extra_coda_gpu[active_idx] += num_extra_loops
+                    if num_extra_loops > 0:
+                        triggered_gpu[active_idx] += 1
 
             if n_act == bsz:
                 pred_tok, pred_conf = act_tok, act_conf
@@ -1462,6 +1548,9 @@ def main() -> None:
     p.add_argument("--top-p", type=float, default=1.0)
     p.add_argument("--adaptive-loop", action="store_true", help="Run extra passes only when pass 0 is below the confidence threshold.")
     p.add_argument("--adaptive-accept-rule", type=str, default="overwrite", choices=["overwrite", "monotone"])
+    p.add_argument("--loop-trigger", type=str, default="confidence", choices=["confidence", "random"], help="Start an extra pass from the 0.90 confidence gate, or from a compute-matched random draw.")
+    p.add_argument("--loop-trigger-prob", type=float, default=0.4622, help="Bernoulli probability used when --loop-trigger random.")
+    p.add_argument("--loop-trigger-seed", type=int, default=42, help="Seed for the random loop trigger. Independent of token sampling.")
     p.add_argument("--dtype", type=str, default="bfloat16", choices=["bfloat16", "float16", "float32"])
     p.add_argument("--device", type=str, default=None)
     args = p.parse_args()
@@ -1505,6 +1594,9 @@ def main() -> None:
         stopping_token_ids=stop_ids,
         adaptive_loop=args.adaptive_loop,
         adaptive_accept_rule=args.adaptive_accept_rule,
+        loop_trigger=args.loop_trigger,
+        loop_trigger_prob=args.loop_trigger_prob,
+        loop_trigger_seed=args.loop_trigger_seed,
     )
 
     decoded = tokenizer.decode(res.generated_ids, skip_special_tokens=False)

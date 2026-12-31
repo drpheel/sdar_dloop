@@ -34,8 +34,12 @@ Every number below uses one harness. Block length 32, 32 denoising steps, `low_c
 | Parcae-SDAR, step 25 | 74.70% | 86.88% | 217.1 | 0.55 s |
 | Parcae-SDAR, step 50 | **76.12%** | **88.25%** | **212.8** | **0.54 s** |
 | Parcae-SDAR, step 75 | 76.24% | 87.64% | 202.3 | 0.53 s |
+| Step 50, random loop, p=0.4622 | 73.49% | 87.49% | 226.8 | 0.63 s |
+| Step 50, always loop, k=2 | 74.65% | 86.58% | 200.9 | 0.45 s |
 
 Step 50 is the checkpoint to cite. Step 75 lands in the same place: the paired GSM8K difference is +0.13 points (z = 0.19). At step 50 the loop fires on 46% of denoising steps, about 0.88 extra passes per step. Raw tokens per forward move from 2.51 on the frozen model to 2.19. Counting the extra forwards, tokens per model call are 1.52.
+
+The last two rows use the same step-50 weights and the same harness. Remasking stays at 0.90. Only the extra-pass start rule changes. The random run starts an extra pass with probability 0.4622, the trigger rate of the reported step-50 run. It fired on 46.19% of denoising steps and averaged 0.66 extra passes per step, below the 0.88 of the 0.90 trigger, because a randomly chosen step often stopped after one extra pass. The always-loop run turns the trigger off and takes two extra passes on every step. Draws for the random run were 72.71%, 75.06%, and 72.71%. Draws for the always-loop run were 74.53%, 74.07%, and 75.36%. Those two latency figures come from two different A100 pods, so they are not a same-machine comparison with the 0.54 s step-50 time.
 
 McNemar's test pairs the step-50 loop with the trained ordinary-pass LoRA (73.19%) on the same 1,319 problems, and keeps only the problems where they disagree. Solving a problem at least once is a tie: 77 disagreements go to the loop and 60 to the ordinary-pass LoRA (exact p = 0.17). The loop pulls ahead when the bar is consistency. At least two of three draws correct: 118 versus 85 (p = 0.024). All three draws correct: 203 versus 137 (p = 0.00041).
 
@@ -68,9 +72,11 @@ On GSM8K, that is worth 4.2 points of avg@3 at step 50, from 71.90% to 76.12%, w
 
 Parcae-SDAR also answers in fewer tokens, 248 down to 213. The cost is latency, 0.31 seconds to 0.54 seconds, because the extra pass is another forward. The GSM8K gain did not carry over to MATH-500, where step 50 stays level with the frozen model at about 50% avg@3.
 
+The same step-50 weights score 73.49% avg@3 when the extra pass starts at random, and 74.65% when every denoising step takes two extra passes. Both stay below the 76.12% of the 0.90 trigger. The random run matched the 46% trigger rate and spent fewer extra passes, 0.66 per step against 0.88.
+
 ## Next steps
 
-The reported Parcae-SDAR run always loops only when a step is under 0.90 confidence, and it allows at most two extra passes. Nothing in the results separates those choices from the LoRA itself. The missing comparison is the same LoRA and the same optimizer, with the trigger turned off so every denoising step gets an extra pass, and with the cap set to one pass and to more than two. Until those runs exist, the uncertainty trigger and the pass count are part of the recipe, and they are still untested as the reason the GSM8K gain appeared.
+The step-50 weights have now been scored with a random extra-pass start and with the trigger turned off at a cap of two passes. Both scored below the 0.90 trigger. The random run matched the trigger rate and spent fewer extra passes than the reported run, so a closer compute match would raise that random probability until extra passes per step sit near 0.88. The pass count is still only partly tested: a cap of one extra pass, and a cap above two, have not been run.
 
 The GSM8K gain also stopped at the edge of the training distribution. A next training run should mix in harder problems, including MATH, and give the stop penalty a horizon long enough that the model practices ending an answer past 512 tokens. The step-50 checkpoint is the right place to start from.
 
